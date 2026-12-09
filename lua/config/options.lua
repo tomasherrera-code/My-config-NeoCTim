@@ -1,5 +1,18 @@
--- Options are automatically loaded before lazy.nvim startup
--- Default options that are always set: https://github.com/LazyVim/LazyVim/blob/main/lua/lazyvim/config/options.lua
--- Add any additional options here
+local opt = vim.opt
 
-vim.g.colorscheme = "rose-pine"
+opt.termguicolors = true
+opt.cursorline = true
+opt.number = true
+opt.relativenumber = true
+opt.signcolumn = "yes"
+opt.splitbelow = true
+opt.splitright = true
+opt.wrap = false
+opt.smoothscroll = true
+opt.laststatus = 3
+opt.showmode = false
+opt.winblend = 10
+opt.pumblend = 10
+
+--Para que quede la configuracion de idioma en nvim
+vim.opt.spelllang = { "es", "en" }
