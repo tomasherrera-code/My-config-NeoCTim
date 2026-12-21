@@ -1,23 +1,34 @@
 # My-config-NeoCTim
 
-Configs de [Neovim](https://neovim.io/) basadas en [LazyVim](https://github.com/LazyVim/LazyVim), publicadas en dos ramas:
+Configs de [Neovim](https://neovim.io/) publicadas en tres ramas según entorno:
 
-| Rama | Descripción |
-| --- | --- |
-| `main` | Config original: LazyVim con plugins separados por archivo (nvim-cmp, JSON, Siyuan, math-conceal, render-markdown, opencode, melange, multicursor y dashboard pixel). |
-| `ryoku-config` | Variante Ryoku LazyVim con tema Kanagawa sincronizado con el wallpaper, plugins reorganizados por área y utilidades de Markdown/Pandoc. |
+| Rama | Base | Descripción |
+| --- | --- | --- |
+| `main` | LazyVim | Config original con plugins separados por archivo (nvim-cmp, JSON, Siyuan, math-conceal, render-markdown, opencode, melange, multicursor y dashboard pixel). |
+| `ryoku-config` | Ryoku LazyVim | Variante con tema Kanagawa sincronizado con el wallpaper, plugins reorganizados por área y utilidades de Markdown/Pandoc. |
+| `PC-home-config` | NvChad v2.5 | Config completa de PC principal: NvChad + `noice.nvim` con selector visual `:CmdlineCustom` (`<leader>uc`, incluye VS Code y Zed Command Palette), Rust (`rustaceanvim` + `crates.nvim`), `nvim-dap` + `dap-ui`, `vimtex`, `conform.nvim` y `NvPluginInstaller`. |
 
-## Cambios de `ryoku-config` respecto de `main`
+## Qué incluye `PC-home-config`
 
-- **Base y tema**: parte de Ryoku LazyVim; el tema Kanagawa se genera desde el palette del wallpaper (`~/.config/kitty/current-theme.conf` o `~/.cache/ryoku/colors.json`).
-- **Plugins por área**: `custom-extras.lua` (visual), `tomex-codex.lua` (IDE/programación y multicursor), `tomex-study.lua` (texto, treesitter, LaTeX/HTML), `ryoku-dashboard.lua` (dashboard con picker contextual), `ryoku.lua` (tema) y `99-ryoku-user.lua` (overrides).
-- **Markdown**: agrega el extra `lazyvim.plugins.extras.lang.markdown` y los módulos `config/markitdown.lua` y `config/pandoc.lua` para convertir documentos.
-- **Se quitaron**: Siyuan, opencode.nvim, melange/CoffeLofi, math-conceal, render-markdown, Markdown-shorts, nvim-cmp (`coddig`), dashboard pixel y `vim-multiple-cursors` (reemplazado por multicursor en `tomex-codex`).
-- **Atajos y opciones**: `init.lua` define `mapleader` y `maplocalleader`; `config/keymaps.lua` y `config/options.lua` vienen ampliados.
+- **UI y `noice.nvim` (`lua/plugins/custom/noice.lua`)**:
+  - Cambio en caliente del estilo de `cmdline` con `:CmdlineCustom`, `:cmdline_custom` o `<leader>uc` y persistencia automática.
+  - 6 estilos incluidos: `Popup (cuadradito)`, `Clásico (abajo)`, `Spotlight (sin bordes)`, `Barra superior (ancha)`, `VS Code Command Palette` y `Zed Command Palette`.
+- **Dashboard e instalador TUI (`lua/chadrc.lua`, `tools/nvim-plugin-installer`)**:
+  - Acceso rápido desde `NvDash` (`pi`) o `:NvPluginInstaller`.
+- **Lenguajes y debugging**:
+  - `rustaceanvim`, `crates.nvim`, `nvim-lspconfig`, `conform.nvim`, `nvim-dap` + `nvim-dap-ui` y `vimtex`.
 
-## Instalación
+## Instalación rápida
 
-Requisitos: `git`, `curl` y Neovim. El instalador hace backup de `~/.config/nvim` si ya existe y deja el repo clonado en su lugar.
+Requisitos: `git`, `curl` y Neovim (`>= 0.10`). Opcional: `cargo` para compilar `nvim-plugin-installer`, `ripgrep` y una Nerd Font.
+
+El instalador hace backup automático de `~/.config/nvim` si ya existe, clona la rama elegida y compila `nvim-plugin-installer` si tenés Rust/Cargo instalado.
+
+### Rama `PC-home-config`
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tomasherrera-code/My-config-NeoCTim/PC-home-config/install.sh | bash -s -- PC-home-config
+```
 
 ### Rama `ryoku-config`
 
@@ -31,4 +42,4 @@ curl -fsSL https://raw.githubusercontent.com/tomasherrera-code/My-config-NeoCTim
 curl -fsSL https://raw.githubusercontent.com/tomasherrera-code/My-config-NeoCTim/main/install.sh | bash -s -- main
 ```
 
-Elegí el comando de la rama que quieras instalar. Al abrir `nvim`, lazy.nvim descargará los plugins en el primer arranque.
+Al abrir `nvim` por primera vez, `lazy.nvim` instalará los plugins y NvChad compilará el caché de `base46`.

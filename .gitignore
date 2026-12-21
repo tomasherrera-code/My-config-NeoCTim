@@ -3,3 +3,6 @@
 *.swo
 .DS_Store
 undo/
+tools/*/target/
+lua/.atl/
+lua/odd/
