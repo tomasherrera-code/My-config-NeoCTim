@@ -118,6 +118,15 @@ return {
         menu_pos = { row = "26%", col = "50%" },
         menu_size = { width = 68, height = "auto", max_height = 12 },
       }),
+      {
+        name = "NvChad nativo (por defecto)",
+        tag = "nvchad",
+        view = "cmdline",
+        is_native = true,
+        command_palette = false,
+        popup_opts = {},
+        popupmenu_opts = {},
+      },
     }
 
     local function read_saved_idx()
@@ -154,18 +163,23 @@ return {
     local function build_noice_opts(idx)
       local m = modes[idx]
       local is_classic = (m.view == "cmdline")
+      local is_native = m.is_native == true
+      -- view efectivo para noice: nunca "native"
+      local effective_view = is_native and "cmdline" or m.view
+      -- para classic (cmdline abajo) search usa cmdline, para popup usa su view
+      local search_view = is_classic and "cmdline" or effective_view
       return {
         cmdline = {
-          enabled = true,
-          view = m.view,
+          enabled = not is_native,
+          view = effective_view,
           format = {
-            cmdline = { view = m.view },
-            search_down = { view = is_classic and "cmdline" or m.view },
-            search_up = { view = is_classic and "cmdline" or m.view },
-            filter = { view = m.view },
-            lua = { view = m.view },
-            help = { view = m.view },
-            calculator = { view = m.view },
+            cmdline = { view = effective_view },
+            search_down = { view = search_view },
+            search_up = { view = search_view },
+            filter = { view = effective_view },
+            lua = { view = effective_view },
+            help = { view = effective_view },
+            calculator = { view = effective_view },
           },
         },
         views = {
@@ -181,7 +195,7 @@ return {
         },
         presets = {
           bottom_search = is_classic,
-          command_palette = m.command_palette,
+          command_palette = is_native and false or m.command_palette,
           long_message_to_split = true,
           lsp_doc_border = true,
         },
@@ -229,25 +243,51 @@ return {
         return
       end
       local m = modes[idx]
+      if not m then
+        return
+      end
       save_idx(idx)
 
-      local noice = require("noice")
-      local Config = require("noice.config")
-      local Commands = require("noice.commands")
-      local Router = require("noice.message.router")
-
-      pcall(noice.disable)
-      clear_noice_caches()
-
-      -- Reconstrucción síncrona y limpia para que noice.setup() no difiera con vim.schedule
-      Config.setup(build_noice_opts(idx))
-      Commands.setup()
-      Router.setup()
-      noice.enable()
-
-      if notify then
-        vim.notify("Estilo cmdline: " .. m.name, vim.log.levels.INFO)
+      local ok_noice, noice = pcall(require, "noice")
+      local ok_cfg, Config = pcall(require, "noice.config")
+      if not (ok_noice and ok_cfg and Config and Config.options) then
+        return
       end
+
+      local is_native = (m.is_native == true)
+      local is_classic = (m.view == "cmdline")
+
+      -- 1. SIEMPRE desactivar noice primero (desengancha ext_cmdline via vim.ui_detach)
+      pcall(noice.disable)
+
+      if is_native then
+        -- Modo NvChad nativo: solo desactivar noice, restaurar cmdheight
+        vim.o.cmdheight = 1
+      else
+        -- 2. Limpiar cachés de vistas, router y cmdline
+        clear_noice_caches()
+
+        -- 3. Construir opciones frescas con build_noice_opts (incluye todos los defaults de noice)
+        local fresh_opts = build_noice_opts(idx)
+
+        -- 4. Ajustar cmdheight (1 para clásico, 0 para popups)
+        vim.o.cmdheight = is_classic and 1 or 0
+
+        -- 5. Reconstruir configuración completa con noice.setup (merge con defaults)
+        noice.setup(fresh_opts)
+
+        -- 6. Re-activar noice (engancha ext_cmdline via vim.ui_attach en M.enable())
+        pcall(noice.enable)
+      end
+
+      -- 7. Redibujar en el siguiente tick sin cerrar el menú flotante
+      vim.schedule(function()
+        pcall(vim.cmd, "redrawstatus!")
+        pcall(vim.cmd, "redraw!")
+        if notify then
+          vim.notify("Estilo cmdline: " .. m.name, vim.log.levels.INFO)
+        end
+      end)
     end
 
     -- Configuración inicial al arrancar
@@ -286,7 +326,7 @@ return {
       for i, m in ipairs(modes) do
         local is_active = (i == vim.g.noice_cmdline_idx)
         local prefix = is_active and " ● " or "   "
-        local right = "[" .. m.tag .. "]"
+        local right = "[" .. (m.tag or "") .. "]"
         local left = prefix .. m.name
         local left_w = vim.fn.strdisplaywidth(left)
         local right_w = vim.fn.strdisplaywidth(right)
@@ -303,16 +343,18 @@ return {
       vim.bo[buf].bufhidden = "wipe"
       vim.bo[buf].filetype = "noice_cmdline_menu"
 
-      -- Resaltado visual por línea
+      -- Resaltado visual por línea (0-based: línea 0 = sep superior, i = item i, #lines-2 = sep inferior, #lines-1 = hint)
       vim.api.nvim_buf_add_highlight(buf, ns, "NoiceMenuHint", 0, 0, -1)
       for i = 1, #modes do
-        local line_idx = first_item_line + i - 2
+        local line_0 = i  -- 0-based: sep superior es línea 0, item 1 es línea 1, etc.
         if i == vim.g.noice_cmdline_idx then
-          vim.api.nvim_buf_add_highlight(buf, ns, "NoiceMenuActive", line_idx, 0, -1)
+          vim.api.nvim_buf_add_highlight(buf, ns, "NoiceMenuActive", line_0, 0, -1)
         end
       end
-      vim.api.nvim_buf_add_highlight(buf, ns, "NoiceMenuHint", last_item_line, 0, -1)
-      vim.api.nvim_buf_add_highlight(buf, ns, "NoiceMenuHint", last_item_line + 1, 0, -1)
+      local sep_bottom_0 = #lines - 2
+      local hint_bottom_0 = #lines - 1
+      vim.api.nvim_buf_add_highlight(buf, ns, "NoiceMenuHint", sep_bottom_0, 0, -1)
+      vim.api.nvim_buf_add_highlight(buf, ns, "NoiceMenuHint", hint_bottom_0, 0, -1)
 
       local height = #lines
       local win = vim.api.nvim_open_win(buf, true, {
@@ -343,6 +385,38 @@ return {
         end
       end
 
+      local function update_menu_selection(old_idx, new_idx)
+        if not vim.api.nvim_buf_is_valid(buf) then
+          return
+        end
+        if old_idx == new_idx then
+          return
+        end
+        -- 1. Quitar highlight de la línea anterior (0-based)
+        local old_line_0 = old_idx
+        vim.api.nvim_buf_clear_namespace(buf, ns, old_line_0, old_line_0 + 1)
+        -- 2. Actualizar texto: quitar ● de la anterior (con modifiable)
+        vim.bo[buf].modifiable = true
+        local old_left = "   " .. modes[old_idx].name
+        local old_right = "[" .. (modes[old_idx].tag or "") .. "]"
+        local old_left_w = vim.fn.strdisplaywidth(old_left)
+        local old_right_w = vim.fn.strdisplaywidth(old_right)
+        local old_gap = math.max(1, inner_width - old_left_w - old_right_w - 1)
+        vim.api.nvim_buf_set_lines(buf, old_line_0, old_line_0 + 1, false, { old_left .. string.rep(" ", old_gap) .. old_right .. " " })
+        -- 3. Actualizar texto: poner ● en la nueva (con modifiable)
+        local new_line_0 = new_idx
+        local new_left = " ● " .. modes[new_idx].name
+        local new_right = "[" .. (modes[new_idx].tag or "") .. "]"
+        local new_left_w = vim.fn.strdisplaywidth(new_left)
+        local new_right_w = vim.fn.strdisplaywidth(new_right)
+        local new_gap = math.max(1, inner_width - new_left_w - new_right_w - 1)
+        vim.api.nvim_buf_set_lines(buf, new_line_0, new_line_0 + 1, false, { new_left .. string.rep(" ", new_gap) .. new_right .. " " })
+        vim.bo[buf].modifiable = false
+        -- 4. Poner highlight en la nueva línea (0-based) DESPUÉS de set_lines
+        vim.api.nvim_buf_add_highlight(buf, ns, "NoiceMenuActive", new_line_0, 0, -1)
+        vim.g.noice_cmdline_idx = new_idx
+      end
+
       local function confirm_row(row)
         local idx = row - first_item_line + 1
         close()
@@ -363,6 +437,10 @@ return {
           next_row = first_item_line
         end
         vim.api.nvim_win_set_cursor(win, { next_row, 0 })
+        local new_idx = next_row - first_item_line + 1
+        local old_idx = vim.g.noice_cmdline_idx
+        apply_mode(new_idx, false)
+        update_menu_selection(old_idx, new_idx)
       end
 
       local opts = { buffer = buf, nowait = true, silent = true }
@@ -381,7 +459,11 @@ return {
           return
         end
         if pos.line >= first_item_line and pos.line <= last_item_line then
+          local new_idx = pos.line - first_item_line + 1
+          local old_idx = vim.g.noice_cmdline_idx
           vim.api.nvim_win_set_cursor(win, { pos.line, 0 })
+          apply_mode(new_idx, false)
+          update_menu_selection(old_idx, new_idx)
           confirm_row(pos.line)
         end
       end, opts)
