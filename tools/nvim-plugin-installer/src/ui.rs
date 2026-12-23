@@ -8,6 +8,7 @@ use ratatui::{
 
 use crate::app::{App, FocusPane, InstallField, ModalState, StatusKind, ThemeKind};
 use crate::catalog::{Category, LazyTrigger};
+use crate::image_preview::IMAGES_UNSUPPORTED_MESSAGE;
 use crate::installer::{generate_lazy_spec, resolve_install_path};
 
 #[derive(Debug, Clone, Copy)]
@@ -160,10 +161,7 @@ fn render_header(frame: &mut Frame, app: &App, pal: &Palette, area: Rect, tall: 
                         .fg(pal.accent_alt)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    "• lazy.nvim spec installer",
-                    Style::default().fg(pal.muted),
-                ),
+                Span::styled("• lazy.nvim spec installer", Style::default().fg(pal.muted)),
             ]),
         ];
         frame.render_widget(
@@ -210,7 +208,13 @@ fn render_header(frame: &mut Frame, app: &App, pal: &Palette, area: Rect, tall: 
     } else {
         let mut line_spans = gradient_spans(" ◢ NVCHAD INSTALLER ◣ ", c1, c2);
         line_spans.push(Span::styled(
-            format!(" {} • {} • {}/{} ", app.theme.name(), badge, installed_count, total_count),
+            format!(
+                " {} • {} • {}/{} ",
+                app.theme.name(),
+                badge,
+                installed_count,
+                total_count
+            ),
             Style::default().fg(pal.muted),
         ));
         frame.render_widget(
@@ -263,9 +267,7 @@ fn render_body(frame: &mut Frame, app: &mut App, pal: &Palette, area: Rect) {
 fn pane_block(title: String, focused: bool, pal: &Palette) -> Block<'static> {
     let border_color = if focused { pal.accent } else { pal.border };
     let title_style = if focused {
-        Style::default()
-            .fg(pal.accent)
-            .add_modifier(Modifier::BOLD)
+        Style::default().fg(pal.accent).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(pal.muted)
     };
@@ -343,7 +345,9 @@ fn render_plugins_column(frame: &mut Frame, app: &App, pal: &Palette, area: Rect
             Block::default()
                 .title(Span::styled(
                     " Buscar ",
-                    Style::default().fg(search_border).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(search_border)
+                        .add_modifier(Modifier::BOLD),
                 ))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
@@ -384,7 +388,12 @@ fn render_plugins_column(frame: &mut Frame, app: &App, pal: &Palette, area: Rect
             let p = &app.plugins[idx];
             let installed = app.installed_repos.contains(&p.repo_id());
             let marker = if installed {
-                Span::styled(" ✓ ", Style::default().fg(pal.success).add_modifier(Modifier::BOLD))
+                Span::styled(
+                    " ✓ ",
+                    Style::default()
+                        .fg(pal.success)
+                        .add_modifier(Modifier::BOLD),
+                )
             } else {
                 Span::styled(" • ", Style::default().fg(pal.muted))
             };
@@ -426,9 +435,10 @@ fn render_details_column(frame: &mut Frame, app: &mut App, pal: &Palette, area: 
     }
 
     let Some(plugin) = app.selected_plugin().cloned() else {
-        let empty = Paragraph::new("Seleccioná un plugin o presioná 'n' para ingresar usuario/repo.")
-            .style(Style::default().fg(pal.muted))
-            .wrap(Wrap { trim: true });
+        let empty =
+            Paragraph::new("Seleccioná un plugin o presioná 'n' para ingresar usuario/repo.")
+                .style(Style::default().fg(pal.muted))
+                .wrap(Wrap { trim: true });
         frame.render_widget(empty, inner);
         return;
     };
@@ -520,12 +530,17 @@ fn render_details_column(frame: &mut Frame, app: &mut App, pal: &Palette, area: 
                     ))
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("  {stars_label}"), Style::default().fg(pal.accent_alt)),
+            Span::styled(
+                format!("  {stars_label}"),
+                Style::default().fg(pal.accent_alt),
+            ),
             source_badge,
             if is_installed {
                 Span::styled(
                     "  [Instalado ✓]",
-                    Style::default().fg(pal.success).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(pal.success)
+                        .add_modifier(Modifier::BOLD),
                 )
             } else {
                 Span::raw("")
@@ -585,7 +600,29 @@ fn render_details_column(frame: &mut Frame, app: &mut App, pal: &Palette, area: 
 
         if preview_inner.width > 0 && preview_inner.height > 0 {
             app.last_preview_rect = Some(preview_inner);
-            if app.preview_cache.uses_kitty_placeholders(
+            if !app.capabilities.supports_image_rendering() {
+                let message = Paragraph::new(IMAGES_UNSUPPORTED_MESSAGE)
+                    .alignment(Alignment::Center)
+                    .wrap(Wrap { trim: false })
+                    .style(
+                        Style::default()
+                            .fg(pal.warning)
+                            .add_modifier(Modifier::BOLD),
+                    );
+                let fits_on_one_line =
+                    usize::from(preview_inner.width) >= IMAGES_UNSUPPORTED_MESSAGE.len();
+                let message_area = if fits_on_one_line {
+                    Rect::new(
+                        preview_inner.x,
+                        preview_inner.y + preview_inner.height.saturating_sub(1) / 2,
+                        preview_inner.width,
+                        1,
+                    )
+                } else {
+                    preview_inner
+                };
+                frame.render_widget(message, message_area);
+            } else if app.preview_cache.uses_kitty_placeholders(
                 &app.capabilities,
                 app.preview_mode,
                 &repo_id,
@@ -621,7 +658,10 @@ fn render_footer(frame: &mut Frame, app: &App, pal: &Palette, area: Rect) {
         Span::styled(" Nav ", Style::default().fg(pal.muted)),
         Span::styled(" Tab ", Style::default().fg(pal.fg).bg(pal.surface_alt)),
         Span::styled(" Panel ", Style::default().fg(pal.muted)),
-        Span::styled(" / ", Style::default().fg(pal.accent_alt).bg(pal.surface_alt)),
+        Span::styled(
+            " / ",
+            Style::default().fg(pal.accent_alt).bg(pal.surface_alt),
+        ),
         Span::styled(" Buscar ", Style::default().fg(pal.muted)),
         Span::styled(" Enter ", Style::default().fg(pal.bg).bg(pal.success)),
         Span::styled(" Instalar ", Style::default().fg(pal.muted)),
@@ -738,7 +778,9 @@ fn render_modal(frame: &mut Frame, app: &App, pal: &Palette, area: Rect) {
             let block = Block::default()
                 .title(Span::styled(
                     format!(" Instalar {} en lazy.nvim / NvChad ", plugin.repo_id()),
-                    Style::default().fg(pal.success).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(pal.success)
+                        .add_modifier(Modifier::BOLD),
                 ))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
@@ -758,7 +800,11 @@ fn render_modal(frame: &mut Frame, app: &App, pal: &Palette, area: Rect) {
             let mut lines = vec![
                 Line::from(vec![
                     Span::styled(
-                        if dir_focused { "▸ Carpeta destino: " } else { "  Carpeta destino: " },
+                        if dir_focused {
+                            "▸ Carpeta destino: "
+                        } else {
+                            "  Carpeta destino: "
+                        },
                         Style::default().fg(if dir_focused { pal.accent } else { pal.muted }),
                     ),
                     Span::styled(
@@ -776,7 +822,11 @@ fn render_modal(frame: &mut Frame, app: &App, pal: &Palette, area: Rect) {
                 ]),
                 Line::from(vec![
                     Span::styled(
-                        if file_focused { "▸ Archivo .lua:    " } else { "  Archivo .lua:    " },
+                        if file_focused {
+                            "▸ Archivo .lua:    "
+                        } else {
+                            "  Archivo .lua:    "
+                        },
                         Style::default().fg(if file_focused { pal.accent } else { pal.muted }),
                     ),
                     Span::styled(
@@ -836,7 +886,9 @@ fn render_modal(frame: &mut Frame, app: &App, pal: &Palette, area: Rect) {
             let block = Block::default()
                 .title(Span::styled(
                     " ⚠ Confirmar sobrescritura ",
-                    Style::default().fg(pal.warning).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(pal.warning)
+                        .add_modifier(Modifier::BOLD),
                 ))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
@@ -892,7 +944,7 @@ fn render_modal(frame: &mut Frame, app: &App, pal: &Palette, area: Rect) {
 mod tests {
     use super::*;
     use crate::catalog::CacheStore;
-    use crate::image_preview::{GraphicsProtocol, TerminalCapabilities};
+    use crate::image_preview::{GraphicsProtocol, PreviewRenderMode, TerminalCapabilities};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{backend::TestBackend, Terminal};
 
@@ -987,5 +1039,62 @@ mod tests {
             .collect();
         assert!(rendered.contains("Kitty Protocol"));
         assert!(rendered.contains('\u{10EEEE}'));
+        assert!(!rendered.contains("images not respond"));
+    }
+
+    #[test]
+    fn unsupported_terminal_preview_shows_exact_images_not_respond_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CacheStore::new(tmp.path().join("cache"));
+        let mut app = App::new_headless(store, dummy_caps(), Some(tmp.path().to_path_buf()));
+        let backend = TestBackend::new(104, 28);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        for mode in [
+            PreviewRenderMode::Auto,
+            PreviewRenderMode::HalfBlock,
+            PreviewRenderMode::Braille,
+        ] {
+            app.preview_mode = mode;
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let rendered: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(
+                rendered.contains("images not respond"),
+                "unsupported terminal must show the exact English message in mode {mode:?}"
+            );
+            assert!(!rendered.contains('\u{10EEEE}'));
+        }
+    }
+
+    #[test]
+    fn supported_terminal_renders_images_without_unsupported_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CacheStore::new(tmp.path().join("cache"));
+        let caps = TerminalCapabilities {
+            host_protocol: GraphicsProtocol::Kitty,
+            effective_protocol: GraphicsProtocol::Kitty,
+            inside_nvim_pty: true,
+            inside_multiplexer: false,
+        };
+        let mut app = App::new_headless(store, caps, Some(tmp.path().to_path_buf()));
+        let backend = TestBackend::new(104, 28);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains("Kitty Protocol"));
+        assert!(rendered.contains('\u{10EEEE}'));
+        assert!(!rendered.contains("images not respond"));
     }
 }

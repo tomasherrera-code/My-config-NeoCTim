@@ -17,6 +17,9 @@ use ratatui::{
 use crate::catalog::{PluginEntry, PreviewMotif};
 use crate::rowcol_diacritics::ROWCOL_DIACRITICS;
 
+/// Exact English message shown when the current terminal cannot render images.
+pub const IMAGES_UNSUPPORTED_MESSAGE: &str = "images not respond";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GraphicsProtocol {
     Kitty,
@@ -102,13 +105,29 @@ impl TerminalCapabilities {
             && self.effective_protocol == GraphicsProtocol::Kitty
     }
 
+    /// True only when the current terminal (and Neovim PTY, if any) can actually display
+    /// images through a supported graphics protocol instead of a text-only fallback.
+    pub fn supports_image_rendering(&self) -> bool {
+        if self.inside_nvim_pty {
+            // Neovim only forwards images through Kitty Unicode placeholders.
+            self.uses_kitty_placeholders()
+        } else {
+            !self.inside_multiplexer && self.effective_protocol.is_native_graphics()
+        }
+    }
+
     pub fn detect_from<F>(get_env: F) -> Self
     where
         F: Fn(&str) -> Option<String>,
     {
         let inside_nvim_pty = get_env("NVIM").is_some_and(|v| !v.trim().is_empty());
+        let term = get_env("TERM").unwrap_or_default().to_ascii_lowercase();
         let inside_multiplexer = get_env("TMUX").is_some_and(|v| !v.trim().is_empty())
-            || get_env("ZELLIJ").is_some_and(|v| !v.trim().is_empty());
+            || get_env("ZELLIJ").is_some_and(|v| !v.trim().is_empty())
+            || get_env("STY").is_some_and(|v| !v.trim().is_empty())
+            || term.starts_with("tmux")
+            || term.starts_with("screen")
+            || term.starts_with("zellij");
 
         if let Some(forced) = get_env("NVIM_INSTALLER_PROTOCOL") {
             let f = forced.trim().to_ascii_lowercase();
@@ -129,7 +148,6 @@ impl TerminalCapabilities {
             }
         }
 
-        let term = get_env("TERM").unwrap_or_default().to_ascii_lowercase();
         let term_program = get_env("TERM_PROGRAM")
             .unwrap_or_default()
             .to_ascii_lowercase();
@@ -137,15 +155,25 @@ impl TerminalCapabilities {
             .unwrap_or_default()
             .to_ascii_lowercase();
 
+        // Konsole gained Kitty graphics protocol support in 22.04; older builds must
+        // not be treated as compatible or the preview would silently draw nothing.
+        let konsole_kitty = get_env("KONSOLE_VERSION")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .is_some_and(|v| v >= 220_400);
+
         let host_protocol = if get_env("KITTY_WINDOW_ID").is_some()
+            || get_env("KITTY_PID").is_some()
             || term.contains("kitty")
+            || term.contains("ghostty")
             || term_program == "ghostty"
             || get_env("GHOSTTY_RESOURCES_DIR").is_some()
+            || konsole_kitty
         {
             GraphicsProtocol::Kitty
         } else if term_program.contains("iterm")
             || lc_terminal.contains("iterm")
             || term_program == "wezterm"
+            || term.contains("wezterm")
             || get_env("WEZTERM_EXECUTABLE").is_some()
         {
             GraphicsProtocol::ITerm2
@@ -177,6 +205,9 @@ impl TerminalCapabilities {
     }
 
     pub fn active_badge(&self, mode: PreviewRenderMode) -> String {
+        if !self.supports_image_rendering() {
+            return IMAGES_UNSUPPORTED_MESSAGE.to_string();
+        }
         match mode {
             PreviewRenderMode::HalfBlock => "ANSI Half-Block".to_string(),
             PreviewRenderMode::Braille => "Unicode Braille".to_string(),
@@ -189,7 +220,10 @@ impl TerminalCapabilities {
                 } else if self.effective_protocol.is_native_graphics() {
                     format!("{} Protocol", self.effective_protocol.short_name())
                 } else if self.inside_nvim_pty && self.host_protocol.is_native_graphics() {
-                    format!("ANSI Half-Block (Neovim PTY • {})", self.host_protocol.short_name())
+                    format!(
+                        "ANSI Half-Block (Neovim PTY • {})",
+                        self.host_protocol.short_name()
+                    )
                 } else if self.inside_nvim_pty {
                     "ANSI Half-Block (Neovim PTY)".to_string()
                 } else {
@@ -265,10 +299,8 @@ impl PreviewCache {
 
         if is_ansi {
             if let Ok(text) = String::from_utf8(bytes) {
-                let clean_lines: Vec<String> = text
-                    .lines()
-                    .map(strip_control_except_printable)
-                    .collect();
+                let clean_lines: Vec<String> =
+                    text.lines().map(strip_control_except_printable).collect();
                 if !clean_lines.is_empty() {
                     self.invalidate_repo(repo_id);
                     self.assets
@@ -296,6 +328,7 @@ impl PreviewCache {
         repo_id: &str,
     ) -> bool {
         if mode != PreviewRenderMode::Auto
+            || !caps.supports_image_rendering()
             || !caps.effective_protocol.is_native_graphics()
             || caps.uses_kitty_placeholders()
         {
@@ -526,7 +559,8 @@ impl PreviewCache {
     pub fn cleanup_kitty_placeholders(&mut self) {
         if self.last_placeholder_signature.take().is_some() {
             if let Some(mut tty) = open_neovim_outer_tty() {
-                let _ = tty.write_all(kitty_delete_image_sequence(kitty_placeholder_id()).as_bytes());
+                let _ =
+                    tty.write_all(kitty_delete_image_sequence(kitty_placeholder_id()).as_bytes());
                 let _ = tty.flush();
             }
         }
@@ -794,10 +828,9 @@ pub fn render_rgba_to_braille(img: &RgbaImage, cols: u16, rows: u16) -> Vec<Line
             for dx in 0..2u32 {
                 for dy in 0..4u32 {
                     let rgb = blend_on_dark(*resized.get_pixel(cx * 2 + dx, cy * 4 + dy));
-                    let lum = (u32::from(rgb.0) * 299
-                        + u32::from(rgb.1) * 587
-                        + u32::from(rgb.2) * 114)
-                        / 1000;
+                    let lum =
+                        (u32::from(rgb.0) * 299 + u32::from(rgb.1) * 587 + u32::from(rgb.2) * 114)
+                            / 1000;
                     if lum > 46 {
                         mask |= DOT_BITS[dx as usize][dy as usize];
                         sum_r += u32::from(rgb.0);
@@ -951,7 +984,14 @@ pub fn generate_motif_canvas(plugin: &PluginEntry, width: u32, height: u32) -> R
             let cx = 14 + LW / 4;
             for (ry, beacon_x) in [(11u32, cx + 10), (18, cx + 26), (25, cx + 6), (32, cx + 20)] {
                 fill(&mut img, cx, ry, LW / 2, 2, (88, 96, 128));
-                fill(&mut img, beacon_x, ry.saturating_sub(1), 5, 4, (249, 226, 175));
+                fill(
+                    &mut img,
+                    beacon_x,
+                    ry.saturating_sub(1),
+                    5,
+                    4,
+                    (249, 226, 175),
+                );
             }
         }
         PreviewMotif::GitDiff => {
@@ -998,7 +1038,11 @@ pub fn generate_motif_canvas(plugin: &PluginEntry, width: u32, height: u32) -> R
 }
 
 /// Resolves whether a disk image exists for `plugin` and preloads it into `PreviewCache`.
-pub fn preload_plugin_image(cache: &mut PreviewCache, plugin: &PluginEntry, image_path: Option<&PathBuf>) {
+pub fn preload_plugin_image(
+    cache: &mut PreviewCache,
+    plugin: &PluginEntry,
+    image_path: Option<&PathBuf>,
+) {
     if let Some(p) = image_path {
         if p.is_file() {
             cache.preload_from_disk(&plugin.repo_id(), p);
@@ -1028,7 +1072,10 @@ mod tests {
             _ => None,
         });
         assert_eq!(kitty_in_nvim.host_protocol, GraphicsProtocol::Kitty);
-        assert_eq!(kitty_in_nvim.effective_protocol, GraphicsProtocol::AnsiUnicode);
+        assert_eq!(
+            kitty_in_nvim.effective_protocol,
+            GraphicsProtocol::AnsiUnicode
+        );
         assert!(kitty_in_nvim.inside_nvim_pty);
 
         let iterm = TerminalCapabilities::detect_from(|k| match k {
@@ -1089,7 +1136,9 @@ mod tests {
                 b64.push_str(&part[idx + 1..]);
             }
         }
-        base64::engine::general_purpose::STANDARD.decode(b64).unwrap()
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap()
     }
 
     #[test]
@@ -1102,14 +1151,15 @@ mod tests {
         let png = decode_kitty_png(&kitty);
         let decoded = image::load_from_memory(&png).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (320, 256));
-        assert!(decoded.width() > 20 * 8, "must exceed the old 8px/cell target");
+        assert!(
+            decoded.width() > 20 * 8,
+            "must exceed the old 8px/cell target"
+        );
 
         let id = kitty_placeholder_id();
         assert!((1..=0xFF_FFFF).contains(&id));
         let seq = encode_kitty_placeholder_image(&img, 20, 8, id).unwrap();
-        assert!(seq.starts_with(&format!(
-            "\x1b_Ga=T,f=100,U=1,i={id},c=20,r=8,q=2,"
-        )));
+        assert!(seq.starts_with(&format!("\x1b_Ga=T,f=100,U=1,i={id},c=20,r=8,q=2,")));
         let png2 = decode_kitty_png(&seq);
         let decoded2 = image::load_from_memory(&png2).unwrap();
         assert_eq!((decoded2.width(), decoded2.height()), (320, 256));
@@ -1201,5 +1251,73 @@ mod tests {
             PreviewRenderMode::HalfBlock,
         );
         assert_eq!(lines.len(), 6);
+    }
+
+    #[test]
+    fn image_support_adapts_per_terminal_and_uses_exact_unsupported_message() {
+        let kitty = TerminalCapabilities::detect_from(|k| match k {
+            "KITTY_WINDOW_ID" => Some("1".into()),
+            _ => None,
+        });
+        assert!(kitty.supports_image_rendering());
+        assert_ne!(
+            kitty.active_badge(PreviewRenderMode::Auto),
+            IMAGES_UNSUPPORTED_MESSAGE
+        );
+
+        let xterm = TerminalCapabilities::detect_from(|k| match k {
+            "TERM" => Some("xterm-256color".into()),
+            _ => None,
+        });
+        assert!(!xterm.supports_image_rendering());
+        assert_eq!(
+            xterm.active_badge(PreviewRenderMode::Auto),
+            "images not respond"
+        );
+
+        let tmux_kitty = TerminalCapabilities::detect_from(|k| match k {
+            "KITTY_WINDOW_ID" => Some("1".into()),
+            "TMUX" => Some("/tmp/tmux-1000/default,1,0".into()),
+            _ => None,
+        });
+        assert!(tmux_kitty.inside_multiplexer);
+        assert!(!tmux_kitty.supports_image_rendering());
+        assert_eq!(
+            tmux_kitty.active_badge(PreviewRenderMode::Braille),
+            "images not respond"
+        );
+
+        let screen_term = TerminalCapabilities::detect_from(|k| match k {
+            "TERM" => Some("screen-256color".into()),
+            _ => None,
+        });
+        assert!(screen_term.inside_multiplexer);
+        assert!(!screen_term.supports_image_rendering());
+
+        let kitty_in_nvim = TerminalCapabilities::detect_from(|k| match k {
+            "KITTY_WINDOW_ID" => Some("1".into()),
+            "NVIM" => Some("/run/user/1000/nvim.1.0".into()),
+            _ => None,
+        });
+        assert!(!kitty_in_nvim.supports_image_rendering());
+        assert_eq!(
+            kitty_in_nvim.active_badge(PreviewRenderMode::Auto),
+            IMAGES_UNSUPPORTED_MESSAGE
+        );
+
+        let placeholder_caps = TerminalCapabilities {
+            host_protocol: GraphicsProtocol::Kitty,
+            effective_protocol: GraphicsProtocol::Kitty,
+            inside_nvim_pty: true,
+            inside_multiplexer: false,
+        };
+        assert!(placeholder_caps.supports_image_rendering());
+
+        let konsole = TerminalCapabilities::detect_from(|k| match k {
+            "KONSOLE_VERSION" => Some("230800".into()),
+            _ => None,
+        });
+        assert_eq!(konsole.host_protocol, GraphicsProtocol::Kitty);
+        assert!(konsole.supports_image_rendering());
     }
 }
