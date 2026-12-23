@@ -15,6 +15,7 @@ use ratatui::{
 };
 
 use crate::catalog::{PluginEntry, PreviewMotif};
+use crate::rowcol_diacritics::ROWCOL_DIACRITICS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GraphicsProtocol {
@@ -77,7 +78,28 @@ pub struct TerminalCapabilities {
 
 impl TerminalCapabilities {
     pub fn detect() -> Self {
-        Self::detect_from(|key| env::var(key).ok())
+        let mut caps = Self::detect_from(|key| env::var(key).ok());
+        if caps.inside_nvim_pty {
+            let can_relay_kitty = !caps.inside_multiplexer
+                && caps.host_protocol == GraphicsProtocol::Kitty
+                && neovim_outer_tty_path().is_some();
+            if can_relay_kitty {
+                // Neovim does not forward Kitty APC sequences from termopen, but Kitty
+                // Unicode placeholders travel through any Unicode cell grid. The image
+                // payload itself is relayed straight to Neovim's outer TTY.
+                caps.effective_protocol = GraphicsProtocol::Kitty;
+            } else if caps.effective_protocol.is_native_graphics() {
+                caps.effective_protocol = GraphicsProtocol::AnsiUnicode;
+            }
+        }
+        caps
+    }
+
+    pub fn uses_kitty_placeholders(&self) -> bool {
+        self.inside_nvim_pty
+            && !self.inside_multiplexer
+            && self.host_protocol == GraphicsProtocol::Kitty
+            && self.effective_protocol == GraphicsProtocol::Kitty
     }
 
     pub fn detect_from<F>(get_env: F) -> Self
@@ -159,7 +181,12 @@ impl TerminalCapabilities {
             PreviewRenderMode::HalfBlock => "ANSI Half-Block".to_string(),
             PreviewRenderMode::Braille => "Unicode Braille".to_string(),
             PreviewRenderMode::Auto => {
-                if self.effective_protocol.is_native_graphics() {
+                if self.uses_kitty_placeholders() {
+                    format!(
+                        "{} Protocol (Neovim placeholders)",
+                        self.effective_protocol.short_name()
+                    )
+                } else if self.effective_protocol.is_native_graphics() {
                     format!("{} Protocol", self.effective_protocol.short_name())
                 } else if self.inside_nvim_pty && self.host_protocol.is_native_graphics() {
                     format!("ANSI Half-Block (Neovim PTY • {})", self.host_protocol.short_name())
@@ -193,6 +220,7 @@ pub struct PreviewCache {
     assets: HashMap<String, DecodedAsset>,
     rendered_lines: HashMap<RenderedLinesKey, Vec<Line<'static>>>,
     last_native_signature: Option<(String, GraphicsProtocol, Rect)>,
+    last_placeholder_signature: Option<(String, Rect)>,
 }
 
 impl PreviewCache {
@@ -210,10 +238,18 @@ impl PreviewCache {
         {
             self.last_native_signature = None;
         }
+        if self
+            .last_placeholder_signature
+            .as_ref()
+            .is_some_and(|(id, _)| id == repo_id)
+        {
+            self.last_placeholder_signature = None;
+        }
     }
 
     pub fn invalidate_native_overlay(&mut self) {
         self.last_native_signature = None;
+        self.last_placeholder_signature = None;
     }
 
     /// Preload/decode local image outside of the Ratatui `draw` closure so rendering stays pure.
@@ -259,10 +295,24 @@ impl PreviewCache {
         mode: PreviewRenderMode,
         repo_id: &str,
     ) -> bool {
-        if mode != PreviewRenderMode::Auto || !caps.effective_protocol.is_native_graphics() {
+        if mode != PreviewRenderMode::Auto
+            || !caps.effective_protocol.is_native_graphics()
+            || caps.uses_kitty_placeholders()
+        {
             return false;
         }
         !matches!(self.assets.get(repo_id), Some(DecodedAsset::AnsiLines(_)))
+    }
+
+    pub fn uses_kitty_placeholders(
+        &self,
+        caps: &TerminalCapabilities,
+        mode: PreviewRenderMode,
+        repo_id: &str,
+    ) -> bool {
+        mode == PreviewRenderMode::Auto
+            && caps.uses_kitty_placeholders()
+            && !matches!(self.assets.get(repo_id), Some(DecodedAsset::AnsiLines(_)))
     }
 
     pub fn render_fallback_lines(
@@ -358,7 +408,10 @@ impl PreviewCache {
 
         let img = match self.assets.get(&plugin.repo_id()) {
             Some(DecodedAsset::Raster(r)) => r.clone(),
-            _ => generate_motif_canvas(plugin, 240, 120),
+            _ => {
+                let (tw, th) = kitty_target_pixels(area.width, area.height);
+                generate_motif_canvas(plugin, tw, th)
+            }
         };
 
         if caps.effective_protocol == GraphicsProtocol::Kitty {
@@ -381,6 +434,181 @@ impl PreviewCache {
 
         Ok(())
     }
+
+    /// Renders a full preview area as Kitty Unicode placeholders. Each cell carries the
+    /// placeholder codepoint, row/column diacritics and the image id encoded in the
+    /// foreground color. Neovim stores these as ordinary terminal cells and repaints them
+    /// in its TUI, so Kitty draws the crisp image aligned with the floating window.
+    pub fn render_placeholder_lines(&self, area: Rect) -> Vec<Line<'static>> {
+        if area.width == 0 || area.height == 0 {
+            return Vec::new();
+        }
+        let id = kitty_placeholder_id();
+        let fg = Color::Rgb(
+            ((id >> 16) & 0xFF) as u8,
+            ((id >> 8) & 0xFF) as u8,
+            (id & 0xFF) as u8,
+        );
+        let mut lines = Vec::with_capacity(usize::from(area.height));
+        for row in 0..area.height {
+            let row_dia = ROWCOL_DIACRITICS.get(usize::from(row)).copied();
+            let mut spans = Vec::with_capacity(usize::from(area.width));
+            for col in 0..area.width {
+                let mut cell = String::with_capacity(6);
+                cell.push('\u{10EEEE}');
+                if let Some(rd) = row_dia {
+                    cell.push(rd);
+                }
+                if let Some(cd) = ROWCOL_DIACRITICS.get(usize::from(col)).copied() {
+                    cell.push(cd);
+                }
+                spans.push(Span::styled(cell, Style::default().fg(fg)));
+            }
+            lines.push(Line::from(spans));
+        }
+        lines
+    }
+
+    /// Sends/removes the virtual Kitty placement (and image payload) through Neovim's
+    /// outer TTY so the image id referenced by the placeholder cells exists in Kitty.
+    pub fn sync_kitty_placeholders(
+        &mut self,
+        plugin: &PluginEntry,
+        caps: &TerminalCapabilities,
+        mode: PreviewRenderMode,
+        area: Rect,
+        modal_open: bool,
+    ) -> io::Result<()> {
+        let repo_id = plugin.repo_id();
+        let active = !modal_open
+            && self.uses_kitty_placeholders(caps, mode, &repo_id)
+            && area.width >= 2
+            && area.height >= 2;
+        let id = kitty_placeholder_id();
+
+        if !active {
+            if self.last_placeholder_signature.take().is_some() {
+                if let Some(mut tty) = open_neovim_outer_tty() {
+                    let _ = tty.write_all(kitty_delete_image_sequence(id).as_bytes());
+                    let _ = tty.flush();
+                }
+            }
+            return Ok(());
+        }
+
+        let sig = (repo_id.clone(), area);
+        if self.last_placeholder_signature.as_ref() == Some(&sig) {
+            return Ok(());
+        }
+
+        let img = match self.assets.get(&repo_id) {
+            Some(DecodedAsset::Raster(r)) => r.clone(),
+            _ => {
+                let (tw, th) = kitty_target_pixels(area.width, area.height);
+                generate_motif_canvas(plugin, tw, th)
+            }
+        };
+        let Some(seq) = encode_kitty_placeholder_image(&img, area.width, area.height, id) else {
+            return Ok(());
+        };
+        let Some(mut tty) = open_neovim_outer_tty() else {
+            return Ok(());
+        };
+        let mut payload = String::with_capacity(seq.len() + 64);
+        payload.push_str(&kitty_delete_image_sequence(id));
+        payload.push_str(&seq);
+        tty.write_all(payload.as_bytes())?;
+        tty.flush()?;
+        self.last_placeholder_signature = Some(sig);
+        Ok(())
+    }
+
+    pub fn cleanup_kitty_placeholders(&mut self) {
+        if self.last_placeholder_signature.take().is_some() {
+            if let Some(mut tty) = open_neovim_outer_tty() {
+                let _ = tty.write_all(kitty_delete_image_sequence(kitty_placeholder_id()).as_bytes());
+                let _ = tty.flush();
+            }
+        }
+    }
+}
+
+fn process_parent_pid(pid: u32) -> Option<u32> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status.lines().find_map(|line| {
+        line.strip_prefix("PPid:")
+            .and_then(|rest| rest.trim().parse::<u32>().ok())
+    })
+}
+
+fn process_comm(pid: u32) -> Option<String> {
+    fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+/// Finds Neovim's own stdout TTY when this process was launched via `termopen`.
+/// Writing Kitty graphics escapes here reaches the outer terminal emulator directly,
+/// bypassing libvterm's cell buffer (which drops raw APC sequences).
+fn neovim_outer_tty_path() -> Option<PathBuf> {
+    let own_tty = fs::read_link("/proc/self/fd/1").ok()?;
+    let mut pid = process_parent_pid(std::process::id())?;
+    for _ in 0..10 {
+        if pid <= 1 {
+            break;
+        }
+        if process_comm(pid).is_some_and(|c| c.starts_with("nvim")) {
+            if let Ok(link) = fs::read_link(format!("/proc/{pid}/fd/1")) {
+                let target = link.to_string_lossy();
+                let is_tty = target.starts_with("/dev/pts/")
+                    || target.starts_with("/dev/tty")
+                    || target.starts_with("/dev/console");
+                if link != own_tty && is_tty {
+                    let candidate = PathBuf::from(format!("/proc/{pid}/fd/1"));
+                    if fs::OpenOptions::new().write(true).open(&candidate).is_ok() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        pid = process_parent_pid(pid)?;
+    }
+    None
+}
+
+fn open_neovim_outer_tty() -> Option<fs::File> {
+    let path = neovim_outer_tty_path()?;
+    fs::OpenOptions::new().write(true).open(path).ok()
+}
+
+pub fn kitty_placeholder_id() -> u32 {
+    (std::process::id() % 0xFF_FFFE) + 1
+}
+
+fn kitty_delete_image_sequence(id: u32) -> String {
+    format!("\x1b_Ga=d,d=I,i={id},q=2;\x1b\\")
+}
+
+/// High-DPI pixel target for Kitty output: 16x32 pixels per terminal cell means Kitty
+/// downsamples instead of enlarging, keeping previews crisp on HiDPI and zoomed terminals.
+fn kitty_target_pixels(cols: u16, rows: u16) -> (u32, u32) {
+    let w = u32::from(cols).saturating_mul(16).clamp(16, 2400);
+    let h = u32::from(rows).saturating_mul(32).clamp(16, 2400);
+    (w, h)
+}
+
+fn encode_scaled_png(img: &RgbaImage, target_w: u32, target_h: u32) -> Option<Vec<u8>> {
+    let mut png_bytes = Vec::new();
+    let dyn_img = DynamicImage::ImageRgba8(img.clone());
+    let resized = if img.width() == target_w && img.height() == target_h {
+        dyn_img
+    } else {
+        dyn_img.resize_exact(target_w, target_h, FilterType::Lanczos3)
+    };
+    resized
+        .write_to(&mut io::Cursor::new(&mut png_bytes), ImageFormat::Png)
+        .ok()?;
+    Some(png_bytes)
 }
 
 fn strip_control_except_printable(line: &str) -> String {
@@ -390,15 +618,8 @@ fn strip_control_except_printable(line: &str) -> String {
 }
 
 pub fn encode_kitty_image(img: &RgbaImage, cols: u16, rows: u16) -> Option<String> {
-    let mut png_bytes = Vec::new();
-    DynamicImage::ImageRgba8(img.clone())
-        .resize_exact(
-            u32::from(cols).saturating_mul(8).clamp(16, 480),
-            u32::from(rows).saturating_mul(16).clamp(16, 280),
-            FilterType::Triangle,
-        )
-        .write_to(&mut io::Cursor::new(&mut png_bytes), ImageFormat::Png)
-        .ok()?;
+    let (target_w, target_h) = kitty_target_pixels(cols, rows);
+    let png_bytes = encode_scaled_png(img, target_w, target_h)?;
 
     let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
     let chunks: Vec<&[u8]> = b64.as_bytes().chunks(4096).collect();
@@ -411,6 +632,36 @@ pub fn encode_kitty_image(img: &RgbaImage, cols: u16, rows: u16) -> Option<Strin
             let _ = write!(
                 out,
                 "\x1b_Ga=T,f=100,c={cols},r={rows},C=1,q=2,m={more};{chunk_str}\x1b\\"
+            );
+        } else {
+            let _ = write!(out, "\x1b_Gm={more},q=2;{chunk_str}\x1b\\");
+        }
+    }
+    Some(out)
+}
+
+/// Encodes an image plus virtual placement (`U=1`) for Kitty Unicode placeholders.
+/// The API never renders directly; placeholder cells drawn through Neovim display it.
+pub fn encode_kitty_placeholder_image(
+    img: &RgbaImage,
+    cols: u16,
+    rows: u16,
+    id: u32,
+) -> Option<String> {
+    let (target_w, target_h) = kitty_target_pixels(cols, rows);
+    let png_bytes = encode_scaled_png(img, target_w, target_h)?;
+
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+    let chunks: Vec<&[u8]> = b64.as_bytes().chunks(4096).collect();
+    let mut out = String::with_capacity(b64.len() + chunks.len() * 48);
+
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let more = usize::from(idx + 1 < chunks.len());
+        let chunk_str = std::str::from_utf8(chunk).ok()?;
+        if idx == 0 {
+            let _ = write!(
+                out,
+                "\x1b_Ga=T,f=100,U=1,i={id},c={cols},r={rows},q=2,m={more};{chunk_str}\x1b\\"
             );
         } else {
             let _ = write!(out, "\x1b_Gm={more},q=2;{chunk_str}\x1b\\");
@@ -604,126 +855,142 @@ pub fn generate_motif_canvas(plugin: &PluginEntry, width: u32, height: u32) -> R
     let mut img = RgbaImage::new(w, h);
     let acc = plugin.accent_rgb;
 
+    // Drawing coordinates are authored on a 240x120 logical canvas and scaled to the
+    // requested pixel size so high-DPI previews stay crisp instead of being upscaled.
+    const LW: u32 = 240;
+    const LH: u32 = 120;
+    let sx = w as f32 / LW as f32;
+    let sy = h as f32 / LH as f32;
+
     // Subtle dark gradient backdrop
     for y in 0..h {
         for x in 0..w {
-            let t = (x + y) as u16;
-            let r = (18u16 + (u16::from(acc.0) * t) / (u16::try_from((w + h) * 7).unwrap_or(900)))
-                .min(52) as u8;
-            let g = (21u16 + (u16::from(acc.1) * t) / (u16::try_from((w + h) * 7).unwrap_or(900)))
-                .min(58) as u8;
-            let b = (32u16 + (u16::from(acc.2) * t) / (u16::try_from((w + h) * 6).unwrap_or(800)))
-                .min(76) as u8;
+            let lx = (x as f32 / sx).round() as u32;
+            let ly = (y as f32 / sy).round() as u32;
+            let t = lx + ly;
+            let den_x = (LW + LH) * 7;
+            let den_y = (LW + LH) * 6;
+            let r = (18u32 + (u32::from(acc.0) * t) / den_x).min(52) as u8;
+            let g = (21u32 + (u32::from(acc.1) * t) / den_x).min(58) as u8;
+            let b = (32u32 + (u32::from(acc.2) * t) / den_y).min(76) as u8;
             img.put_pixel(x, y, Rgba([r, g, b, 255]));
         }
     }
 
+    let fill = |img: &mut RgbaImage, x0: u32, y0: u32, ww: u32, hh: u32, color: (u8, u8, u8)| {
+        let px0 = (x0 as f32 * sx).round() as u32;
+        let py0 = (y0 as f32 * sy).round() as u32;
+        let pw = ((ww as f32 * sx).round() as u32).max(1);
+        let ph = ((hh as f32 * sy).round() as u32).max(1);
+        fill_rect(img, px0, py0, pw, ph, color);
+    };
+
     // Editor frame + top tabbar + bottom statusline
-    fill_rect(&mut img, 2, 2, w - 4, 4, (30, 34, 50));
-    fill_rect(&mut img, 4, 3, 14, 2, acc);
-    fill_rect(&mut img, 20, 3, 12, 2, (72, 80, 110));
-    fill_rect(&mut img, 2, h - 5, w - 4, 3, (28, 32, 46));
-    fill_rect(&mut img, 2, h - 5, 16, 3, acc);
+    fill(&mut img, 2, 2, LW - 4, 4, (30, 34, 50));
+    fill(&mut img, 4, 3, 14, 2, acc);
+    fill(&mut img, 20, 3, 12, 2, (72, 80, 110));
+    fill(&mut img, 2, LH - 5, LW - 4, 3, (28, 32, 46));
+    fill(&mut img, 2, LH - 5, 16, 3, acc);
 
     // Line-number gutter
-    fill_rect(&mut img, 2, 6, 6, h - 11, (24, 27, 40));
-    for gy in (8..(h - 7)).step_by(4) {
-        fill_rect(&mut img, 4, gy, 2, 2, (76, 84, 116));
+    fill(&mut img, 2, 6, 6, LH - 11, (24, 27, 40));
+    for gy in (8..(LH - 7)).step_by(4) {
+        fill(&mut img, 4, gy, 2, 2, (76, 84, 116));
     }
 
     match plugin.motif {
         PreviewMotif::LspDiagnostics => {
-            fill_rect(&mut img, 12, 9, w / 3, 2, (137, 180, 250));
-            fill_rect(&mut img, 16, 14, w / 4, 2, (198, 208, 245));
+            fill(&mut img, 12, 9, LW / 3, 2, (137, 180, 250));
+            fill(&mut img, 16, 14, LW / 4, 2, (198, 208, 245));
             // Diagnostic error line + pill
-            fill_rect(&mut img, 16, 19, w / 3, 2, (243, 139, 168));
-            fill_rect(&mut img, 18 + w / 3, 18, w / 4, 4, (90, 36, 54));
-            fill_rect(&mut img, 20 + w / 3, 19, w / 6, 2, (243, 139, 168));
+            fill(&mut img, 16, 19, LW / 3, 2, (243, 139, 168));
+            fill(&mut img, 18 + LW / 3, 18, LW / 4, 4, (90, 36, 54));
+            fill(&mut img, 20 + LW / 3, 19, LW / 6, 2, (243, 139, 168));
             // Floating hover doc box
-            fill_rect(&mut img, w / 3, 25, w / 2, 13, (36, 42, 62));
-            fill_rect(&mut img, w / 3, 25, w / 2, 2, acc);
-            fill_rect(&mut img, w / 3 + 4, 30, w / 3, 2, (186, 194, 222));
-            fill_rect(&mut img, w / 3 + 4, 34, w / 4, 2, (166, 227, 161));
+            fill(&mut img, LW / 3, 25, LW / 2, 13, (36, 42, 62));
+            fill(&mut img, LW / 3, 25, LW / 2, 2, acc);
+            fill(&mut img, LW / 3 + 4, 30, LW / 3, 2, (186, 194, 222));
+            fill(&mut img, LW / 3 + 4, 34, LW / 4, 2, (166, 227, 161));
         }
         PreviewMotif::FloatingUi => {
             // Dimmed code lines behind floating cmdline & toast
             for ry in [10u32, 15, 20, 25, 30] {
-                fill_rect(&mut img, 12, ry, w / 2, 2, (56, 62, 86));
+                fill(&mut img, 12, ry, LW / 2, 2, (56, 62, 86));
             }
             // Centered floating cmdline palette
-            let box_w = (w * 3) / 5;
-            let bx = (w - box_w) / 2;
-            fill_rect(&mut img, bx, 13, box_w, 14, (35, 39, 58));
-            fill_rect(&mut img, bx, 13, box_w, 2, acc);
-            fill_rect(&mut img, bx + 4, 18, box_w - 10, 2, (205, 214, 244));
-            fill_rect(&mut img, bx + 4, 22, box_w / 2, 2, (148, 226, 213));
+            let box_w = (LW * 3) / 5;
+            let bx = (LW - box_w) / 2;
+            fill(&mut img, bx, 13, box_w, 14, (35, 39, 58));
+            fill(&mut img, bx, 13, box_w, 2, acc);
+            fill(&mut img, bx + 4, 18, box_w - 10, 2, (205, 214, 244));
+            fill(&mut img, bx + 4, 22, box_w / 2, 2, (148, 226, 213));
             // Top-right notification toast
-            fill_rect(&mut img, w - w / 3 - 4, 7, w / 3, 8, (44, 49, 72));
-            fill_rect(&mut img, w - w / 3 - 4, 7, 3, 8, (250, 179, 135));
+            fill(&mut img, LW - LW / 3 - 4, 7, LW / 3, 8, (44, 49, 72));
+            fill(&mut img, LW - LW / 3 - 4, 7, 3, 8, (250, 179, 135));
         }
         PreviewMotif::SyntaxEditing => {
             // Highlighted surrounding brackets / matching AST nodes
-            fill_rect(&mut img, 12, 11, 4, 4, acc);
-            fill_rect(&mut img, 18, 12, w / 2, 2, (166, 227, 161));
-            fill_rect(&mut img, 20 + w / 2, 11, 4, 4, acc);
+            fill(&mut img, 12, 11, 4, 4, acc);
+            fill(&mut img, 18, 12, LW / 2, 2, (166, 227, 161));
+            fill(&mut img, 20 + LW / 2, 11, 4, 4, acc);
 
-            fill_rect(&mut img, 16, 19, 6, 3, (249, 226, 175));
-            fill_rect(&mut img, 24, 19, w / 3, 3, (186, 194, 222));
-            fill_rect(&mut img, 26 + w / 3, 19, 6, 3, (249, 226, 175));
+            fill(&mut img, 16, 19, 6, 3, (249, 226, 175));
+            fill(&mut img, 24, 19, LW / 3, 3, (186, 194, 222));
+            fill(&mut img, 26 + LW / 3, 19, 6, 3, (249, 226, 175));
 
-            fill_rect(&mut img, 16, 27, w / 2, 2, (137, 180, 250));
-            fill_rect(&mut img, 12, 33, w / 3, 2, acc);
+            fill(&mut img, 16, 27, LW / 2, 2, (137, 180, 250));
+            fill(&mut img, 12, 33, LW / 3, 2, acc);
         }
         PreviewMotif::JumpNavigation => {
             // Left explorer/bookmark rail + jump beacons
-            fill_rect(&mut img, 9, 7, w / 4, h - 13, (26, 30, 45));
+            fill(&mut img, 9, 7, LW / 4, LH - 13, (26, 30, 45));
             for (idx, ry) in [10u32, 15, 20, 25, 30].into_iter().enumerate() {
                 let c = if idx == 1 { acc } else { (108, 118, 154) };
-                fill_rect(&mut img, 12, ry, w / 5, 2, c);
+                fill(&mut img, 12, ry, LW / 5, 2, c);
             }
-            let cx = 14 + w / 4;
+            let cx = 14 + LW / 4;
             for (ry, beacon_x) in [(11u32, cx + 10), (18, cx + 26), (25, cx + 6), (32, cx + 20)] {
-                fill_rect(&mut img, cx, ry, w / 2, 2, (88, 96, 128));
-                fill_rect(&mut img, beacon_x, ry.saturating_sub(1), 5, 4, (249, 226, 175));
+                fill(&mut img, cx, ry, LW / 2, 2, (88, 96, 128));
+                fill(&mut img, beacon_x, ry.saturating_sub(1), 5, 4, (249, 226, 175));
             }
         }
         PreviewMotif::GitDiff => {
             // Split diff hunks (red deletions on left, green additions on right)
-            let mid = 10 + (w - 14) / 2;
-            fill_rect(&mut img, mid - 1, 7, 2, h - 13, (42, 47, 68));
-            fill_rect(&mut img, 12, 10, mid - 16, 2, (120, 130, 166));
-            fill_rect(&mut img, 12, 15, mid - 15, 4, (86, 34, 48));
-            fill_rect(&mut img, 14, 16, mid - 20, 2, (243, 139, 168));
-            fill_rect(&mut img, 12, 22, mid - 15, 4, (86, 34, 48));
-            fill_rect(&mut img, 14, 23, mid - 22, 2, (243, 139, 168));
+            let mid = 10 + (LW - 14) / 2;
+            fill(&mut img, mid - 1, 7, 2, LH - 13, (42, 47, 68));
+            fill(&mut img, 12, 10, mid - 16, 2, (120, 130, 166));
+            fill(&mut img, 12, 15, mid - 15, 4, (86, 34, 48));
+            fill(&mut img, 14, 16, mid - 20, 2, (243, 139, 168));
+            fill(&mut img, 12, 22, mid - 15, 4, (86, 34, 48));
+            fill(&mut img, 14, 23, mid - 22, 2, (243, 139, 168));
 
-            fill_rect(&mut img, mid + 3, 10, w - mid - 8, 2, (120, 130, 166));
-            fill_rect(&mut img, mid + 3, 15, w - mid - 7, 5, (30, 74, 52));
-            fill_rect(&mut img, mid + 5, 16, w - mid - 12, 2, (166, 227, 161));
-            fill_rect(&mut img, mid + 3, 23, w - mid - 7, 5, (30, 74, 52));
-            fill_rect(&mut img, mid + 5, 24, w - mid - 14, 2, (166, 227, 161));
+            fill(&mut img, mid + 3, 10, LW - mid - 8, 2, (120, 130, 166));
+            fill(&mut img, mid + 3, 15, LW - mid - 7, 5, (30, 74, 52));
+            fill(&mut img, mid + 5, 16, LW - mid - 12, 2, (166, 227, 161));
+            fill(&mut img, mid + 3, 23, LW - mid - 7, 5, (30, 74, 52));
+            fill(&mut img, mid + 5, 24, LW - mid - 14, 2, (166, 227, 161));
         }
         PreviewMotif::AiAssistant => {
             // Code pane + AI ghost text + right chat sidebar
-            let chat_x = (w * 3) / 5;
-            fill_rect(&mut img, 12, 10, chat_x - 16, 2, (137, 180, 250));
-            fill_rect(&mut img, 16, 15, chat_x - 24, 2, (203, 166, 247));
+            let chat_x = (LW * 3) / 5;
+            fill(&mut img, 12, 10, chat_x - 16, 2, (137, 180, 250));
+            fill(&mut img, 16, 15, chat_x - 24, 2, (203, 166, 247));
             // Ghost inline completion lines
-            fill_rect(&mut img, 16, 20, chat_x - 20, 2, (94, 118, 136));
-            fill_rect(&mut img, 16, 24, chat_x - 26, 2, (94, 118, 136));
+            fill(&mut img, 16, 20, chat_x - 20, 2, (94, 118, 136));
+            fill(&mut img, 16, 24, chat_x - 26, 2, (94, 118, 136));
 
-            fill_rect(&mut img, chat_x, 7, w - chat_x - 4, h - 13, (29, 33, 50));
-            fill_rect(&mut img, chat_x, 7, w - chat_x - 4, 3, acc);
-            fill_rect(&mut img, chat_x + 3, 13, w - chat_x - 10, 4, (46, 52, 76));
-            fill_rect(&mut img, chat_x + 3, 20, w - chat_x - 10, 6, (40, 60, 78));
-            fill_rect(&mut img, chat_x + 3, 29, w - chat_x - 12, 4, acc);
+            fill(&mut img, chat_x, 7, LW - chat_x - 4, LH - 13, (29, 33, 50));
+            fill(&mut img, chat_x, 7, LW - chat_x - 4, 3, acc);
+            fill(&mut img, chat_x + 3, 13, LW - chat_x - 10, 4, (46, 52, 76));
+            fill(&mut img, chat_x + 3, 20, LW - chat_x - 10, 6, (40, 60, 78));
+            fill(&mut img, chat_x + 3, 29, LW - chat_x - 12, 4, acc);
         }
         PreviewMotif::CustomPlugin => {
-            fill_rect(&mut img, 14, 10, w - 22, 10, (34, 39, 58));
-            fill_rect(&mut img, 14, 10, 4, 10, acc);
-            fill_rect(&mut img, 22, 13, w / 2, 3, acc);
-            fill_rect(&mut img, 14, 24, w / 3, 3, (148, 226, 213));
-            fill_rect(&mut img, 14, 30, (w * 3) / 5, 2, (166, 173, 200));
+            fill(&mut img, 14, 10, LW - 22, 10, (34, 39, 58));
+            fill(&mut img, 14, 10, 4, 10, acc);
+            fill(&mut img, 22, 13, LW / 2, 3, acc);
+            fill(&mut img, 14, 24, LW / 3, 3, (148, 226, 213));
+            fill(&mut img, 14, 30, (LW * 3) / 5, 2, (166, 173, 200));
         }
     }
 
@@ -813,6 +1080,99 @@ mod tests {
         let sixel = encode_sixel_image(&img, 20, 8).unwrap();
         assert!(sixel.starts_with("\x1bPq"));
         assert!(sixel.ends_with("\x1b\\"));
+    }
+
+    fn decode_kitty_png(seq: &str) -> Vec<u8> {
+        let mut b64 = String::new();
+        for part in seq.split("\x1b\\") {
+            if let Some(idx) = part.find(';') {
+                b64.push_str(&part[idx + 1..]);
+            }
+        }
+        base64::engine::general_purpose::STANDARD.decode(b64).unwrap()
+    }
+
+    #[test]
+    fn kitty_encoders_emit_high_resolution_png_and_placeholder_sequences() {
+        let plugin = &embedded_catalog()[0];
+        let img = generate_motif_canvas(plugin, 64, 32);
+
+        let kitty = encode_kitty_image(&img, 20, 8).unwrap();
+        assert!(kitty.starts_with("\x1b_Ga=T,f=100,c=20,r=8,C=1,q=2,"));
+        let png = decode_kitty_png(&kitty);
+        let decoded = image::load_from_memory(&png).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (320, 256));
+        assert!(decoded.width() > 20 * 8, "must exceed the old 8px/cell target");
+
+        let id = kitty_placeholder_id();
+        assert!((1..=0xFF_FFFF).contains(&id));
+        let seq = encode_kitty_placeholder_image(&img, 20, 8, id).unwrap();
+        assert!(seq.starts_with(&format!(
+            "\x1b_Ga=T,f=100,U=1,i={id},c=20,r=8,q=2,"
+        )));
+        let png2 = decode_kitty_png(&seq);
+        let decoded2 = image::load_from_memory(&png2).unwrap();
+        assert_eq!((decoded2.width(), decoded2.height()), (320, 256));
+    }
+
+    #[test]
+    fn placeholder_lines_encode_image_id_color_rows_and_columns() {
+        assert!(ROWCOL_DIACRITICS.len() >= 256);
+        let cache = PreviewCache::new();
+        let area = Rect::new(0, 0, 5, 3);
+        let lines = cache.render_placeholder_lines(area);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].spans.len(), 5);
+
+        let id = kitty_placeholder_id();
+        let expected_fg = Color::Rgb(
+            ((id >> 16) & 0xFF) as u8,
+            ((id >> 8) & 0xFF) as u8,
+            (id & 0xFF) as u8,
+        );
+        let first: Vec<char> = lines[0].spans[0].content.chars().collect();
+        assert_eq!(first[0], '\u{10EEEE}');
+        assert_eq!(first[1], ROWCOL_DIACRITICS[0]);
+        assert_eq!(first[2], ROWCOL_DIACRITICS[0]);
+        assert_eq!(lines[0].spans[0].style.fg, Some(expected_fg));
+
+        let cell: Vec<char> = lines[2].spans[3].content.chars().collect();
+        assert_eq!(cell[0], '\u{10EEEE}');
+        assert_eq!(cell[1], ROWCOL_DIACRITICS[2]);
+        assert_eq!(cell[2], ROWCOL_DIACRITICS[3]);
+
+        let wide = cache.render_placeholder_lines(Rect::new(0, 0, 300, 2));
+        assert_eq!(wide[0].spans.len(), 300);
+        let far: Vec<char> = wide[0].spans[299].content.chars().collect();
+        assert_eq!(far[0], '\u{10EEEE}');
+        assert_eq!(far.len(), 2);
+    }
+
+    #[test]
+    fn nvim_placeholder_mode_only_activates_for_kitty_outside_multiplexer() {
+        let mut caps = TerminalCapabilities {
+            host_protocol: GraphicsProtocol::Kitty,
+            effective_protocol: GraphicsProtocol::Kitty,
+            inside_nvim_pty: true,
+            inside_multiplexer: false,
+        };
+        assert!(caps.uses_kitty_placeholders());
+        assert!(PreviewCache::new().uses_kitty_placeholders(
+            &caps,
+            PreviewRenderMode::Auto,
+            "owner/repo"
+        ));
+        assert!(!PreviewCache::new().uses_kitty_placeholders(
+            &caps,
+            PreviewRenderMode::HalfBlock,
+            "owner/repo"
+        ));
+
+        caps.inside_multiplexer = true;
+        assert!(!caps.uses_kitty_placeholders());
+        caps.inside_multiplexer = false;
+        caps.effective_protocol = GraphicsProtocol::AnsiUnicode;
+        assert!(!caps.uses_kitty_placeholders());
     }
 
     #[test]

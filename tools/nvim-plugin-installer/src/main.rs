@@ -2,6 +2,7 @@ pub mod app;
 pub mod catalog;
 pub mod image_preview;
 pub mod installer;
+pub mod rowcol_diacritics;
 pub mod ui;
 
 use std::io::{self, IsTerminal, Stdout, Write};
@@ -93,14 +94,24 @@ fn run_event_loop(guard: &mut TerminalGuard, app: &mut App) -> Result<()> {
 
             if let (Some(plugin), Some(rect)) = (app.selected_plugin().cloned(), app.last_preview_rect)
             {
+                let caps = app.capabilities.clone();
+                let mode = app.preview_mode;
+                let modal_open = app.modal.is_some();
                 let mut stdout = io::stdout();
                 let _ = app.preview_cache.sync_native_overlay(
                     &mut stdout,
                     &plugin,
-                    &app.capabilities,
-                    app.preview_mode,
+                    &caps,
+                    mode,
                     rect,
-                    app.modal.is_some(),
+                    modal_open,
+                );
+                let _ = app.preview_cache.sync_kitty_placeholders(
+                    &plugin,
+                    &caps,
+                    mode,
+                    rect,
+                    modal_open,
                 );
             }
             dirty = false;
@@ -139,5 +150,7 @@ fn main() -> Result<()> {
     let mut app = App::new(cache_store, capabilities);
     let mut guard = TerminalGuard::enter(clear_kitty)?;
 
-    run_event_loop(&mut guard, &mut app)
+    let result = run_event_loop(&mut guard, &mut app);
+    app.preview_cache.cleanup_kitty_placeholders();
+    result
 }

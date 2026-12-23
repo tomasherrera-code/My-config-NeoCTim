@@ -585,10 +585,18 @@ fn render_details_column(frame: &mut Frame, app: &mut App, pal: &Palette, area: 
 
         if preview_inner.width > 0 && preview_inner.height > 0 {
             app.last_preview_rect = Some(preview_inner);
-            if !app
-                .preview_cache
-                .uses_native_overlay(&app.capabilities, app.preview_mode, &repo_id)
-            {
+            if app.preview_cache.uses_kitty_placeholders(
+                &app.capabilities,
+                app.preview_mode,
+                &repo_id,
+            ) {
+                let placeholder_lines = app.preview_cache.render_placeholder_lines(preview_inner);
+                frame.render_widget(Paragraph::new(placeholder_lines), preview_inner);
+            } else if !app.preview_cache.uses_native_overlay(
+                &app.capabilities,
+                app.preview_mode,
+                &repo_id,
+            ) {
                 let art_lines = app.preview_cache.render_fallback_lines(
                     &plugin,
                     preview_inner,
@@ -953,5 +961,31 @@ mod tests {
             .collect();
         assert!(modal_rendered.contains("Carpeta destino"));
         assert!(modal_rendered.contains("conform.lua"));
+    }
+
+    #[test]
+    fn kitty_placeholder_mode_renders_placeholder_cells_in_preview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CacheStore::new(tmp.path().join("cache"));
+        let caps = TerminalCapabilities {
+            host_protocol: GraphicsProtocol::Kitty,
+            effective_protocol: GraphicsProtocol::Kitty,
+            inside_nvim_pty: true,
+            inside_multiplexer: false,
+        };
+        let mut app = App::new_headless(store, caps, Some(tmp.path().to_path_buf()));
+        let backend = TestBackend::new(104, 28);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains("Kitty Protocol"));
+        assert!(rendered.contains('\u{10EEEE}'));
     }
 }
