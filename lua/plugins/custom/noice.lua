@@ -202,11 +202,31 @@ return {
       }
     end
 
-    local function clear_noice_caches()
+    local function reset_noice_state()
       local ok_mgr, Manager = pcall(require, "noice.message.manager")
-      local ok_cmd, OldCmdline = pcall(require, "noice.ui.cmdline")
-      if ok_mgr and ok_cmd and OldCmdline.message then
-        pcall(Manager.remove, OldCmdline.message)
+      local ok_cmd, Cmdline = pcall(require, "noice.ui.cmdline")
+      if ok_cmd then
+        if ok_mgr and Cmdline.message then
+          pcall(Manager.remove, Cmdline.message)
+        end
+        if Cmdline.message and Cmdline.message.clear then
+          pcall(function()
+            Cmdline.message:clear()
+          end)
+        end
+        Cmdline.cmdlines = {}
+        Cmdline.active = nil
+        Cmdline.position = nil
+        Cmdline.confirm_message = nil
+      end
+
+      local ok_pmenu, Popupmenu = pcall(require, "noice.ui.popupmenu")
+      if ok_pmenu then
+        Popupmenu.state = { visible = false, items = {} }
+      end
+      local ok_pmenu_nui, PopupmenuNui = pcall(require, "noice.ui.popupmenu.nui")
+      if ok_pmenu_nui and PopupmenuNui.on_hide then
+        pcall(PopupmenuNui.on_hide)
       end
 
       local ok_view, View = pcall(require, "noice.view")
@@ -227,16 +247,20 @@ return {
         Router._tick = 0
       end
 
-      for _, mod in ipairs({
-        "noice.config.cmdline",
-        "noice.config.views",
-        "noice.ui.cmdline",
-        "noice.ui.popupmenu",
-        "noice.ui.popupmenu.nui",
-      }) do
-        package.loaded[mod] = nil
+      if ok_mgr and Manager.clear then
+        pcall(Manager.clear)
       end
     end
+
+    local function sync_transparent()
+      pcall(function()
+        if vim.g.transparent_enabled then
+          require("transparent").clear()
+        end
+      end)
+    end
+
+    local apply_seq = 0
 
     local function apply_mode(idx, notify)
       if idx < 1 or idx > #modes then
@@ -248,40 +272,58 @@ return {
       end
       save_idx(idx)
 
-      local ok_noice, noice = pcall(require, "noice")
-      local ok_cfg, Config = pcall(require, "noice.config")
-      if not (ok_noice and ok_cfg and Config and Config.options) then
-        return
-      end
+      apply_seq = apply_seq + 1
+      local seq = apply_seq
 
-      local is_native = (m.is_native == true)
-      local is_classic = (m.view == "cmdline")
-
-      -- 1. SIEMPRE desactivar noice primero (desengancha ext_cmdline via vim.ui_detach)
-      pcall(noice.disable)
-
-      if is_native then
-        -- Modo NvChad nativo: solo desactivar noice, restaurar cmdheight
-        vim.o.cmdheight = 1
-      else
-        -- 2. Limpiar cachés de vistas, router y cmdline
-        clear_noice_caches()
-
-        -- 3. Construir opciones frescas con build_noice_opts (incluye todos los defaults de noice)
-        local fresh_opts = build_noice_opts(idx)
-
-        -- 4. Ajustar cmdheight (1 para clásico, 0 para popups)
-        vim.o.cmdheight = is_classic and 1 or 0
-
-        -- 5. Reconstruir configuración completa con noice.setup (merge con defaults)
-        noice.setup(fresh_opts)
-
-        -- 6. Re-activar noice (engancha ext_cmdline via vim.ui_attach en M.enable())
-        pcall(noice.enable)
-      end
-
-      -- 7. Redibujar en el siguiente tick sin cerrar el menú flotante
       vim.schedule(function()
+        if seq ~= apply_seq then
+          return
+        end
+
+        local ok_noice, noice = pcall(require, "noice")
+        local ok_cfg, Config = pcall(require, "noice.config")
+        if not (ok_noice and ok_cfg) then
+          return
+        end
+
+        local is_native = (m.is_native == true)
+        local is_classic = (m.view == "cmdline")
+
+        -- 1. Desactivar noice si está activo (desengancha ext_cmdline via vim.ui_detach)
+        if Config.is_running() then
+          pcall(noice.disable)
+        end
+
+        -- 2. Resetear estado interno de vistas, router, cmdline y popupmenu
+        --    sin invalidar package.loaded (evita desincronizar proxies noice.util.lazy)
+        reset_noice_state()
+
+        if is_native then
+          -- Modo NvChad nativo: dejar noice desactivado y restaurar cmdheight
+          vim.o.cmdheight = 1
+        else
+          -- 3. Reconstruir configuración, comandos, router y habilitar atómicamente
+          local fresh_opts = build_noice_opts(idx)
+          local ok_util, Util = pcall(require, "noice.util")
+          local function reload_noice()
+            require("noice.config").setup(fresh_opts)
+            require("noice.commands").setup()
+            require("noice.message.router").setup()
+            noice.enable()
+          end
+          if ok_util and Util.try then
+            Util.try(reload_noice)
+          else
+            pcall(reload_noice)
+          end
+
+          -- 4. Ajustar cmdheight después de habilitar noice (1 para clásico, 0 para popups)
+          vim.o.cmdheight = is_classic and 1 or 0
+
+          -- 5. Re-aplicar transparencia sobre los highlights de Noice si está activa
+          sync_transparent()
+        end
+
         pcall(vim.cmd, "redrawstatus!")
         pcall(vim.cmd, "redraw!")
         if notify then
@@ -290,8 +332,20 @@ return {
       end)
     end
 
-    -- Configuración inicial al arrancar
-    require("noice").setup(build_noice_opts(vim.g.noice_cmdline_idx))
+    -- Configuración inicial al arrancar (respetando el modo guardado, incluido NvChad nativo)
+    do
+      local initial_mode = modes[vim.g.noice_cmdline_idx]
+      if initial_mode and initial_mode.is_native then
+        vim.o.cmdheight = 1
+      else
+        local is_classic = initial_mode and initial_mode.view == "cmdline"
+        require("noice").setup(build_noice_opts(vim.g.noice_cmdline_idx))
+        vim.schedule(function()
+          vim.o.cmdheight = is_classic and 1 or 0
+          sync_transparent()
+        end)
+      end
+    end
 
     local function setup_menu_highlights()
       local function set_hl(name, link_to, extra)
@@ -316,7 +370,16 @@ return {
       local buf = vim.api.nvim_create_buf(false, true)
       local ns = vim.api.nvim_create_namespace("noice_cmdline_menu")
 
-      local inner_width = 46
+      local hint_line = " ↑/↓ j/k mover · 1-" .. #modes .. " elegir · Enter/Clic · q/Esc "
+      local inner_width = math.max(52, vim.fn.strdisplaywidth(hint_line))
+      for _, m in ipairs(modes) do
+        local needed = vim.fn.strdisplaywidth(" ● " .. m.name .. "  [" .. (m.tag or "") .. "] ")
+        if needed > inner_width then
+          inner_width = needed
+        end
+      end
+      inner_width = math.min(inner_width, math.max(30, vim.o.columns - 4))
+
       local sep = " " .. string.rep("─", inner_width - 2) .. " "
       local lines = {
         sep,
@@ -336,7 +399,7 @@ return {
       local last_item_line = first_item_line + #modes - 1
 
       table.insert(lines, sep)
-      table.insert(lines, " ↑/↓ j/k mover · Enter/Clic elegir · q/Esc ")
+      table.insert(lines, hint_line)
 
       vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
       vim.bo[buf].modifiable = false
@@ -459,14 +522,15 @@ return {
           return
         end
         if pos.line >= first_item_line and pos.line <= last_item_line then
-          local new_idx = pos.line - first_item_line + 1
-          local old_idx = vim.g.noice_cmdline_idx
-          vim.api.nvim_win_set_cursor(win, { pos.line, 0 })
-          apply_mode(new_idx, false)
-          update_menu_selection(old_idx, new_idx)
           confirm_row(pos.line)
         end
       end, opts)
+      for i = 1, #modes do
+        vim.keymap.set("n", tostring(i), function()
+          close()
+          apply_mode(i, true)
+        end, opts)
+      end
       vim.keymap.set("n", "q", close, opts)
       vim.keymap.set("n", "<Esc>", close, opts)
     end, {})
