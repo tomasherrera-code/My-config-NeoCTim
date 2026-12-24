@@ -9,7 +9,7 @@ o.shiftwidth = 2      -- Espacios por nivel de indentación
 o.softtabstop = 2     -- Espacios al pulsar Tab/BS en modo inserción
 o.smartindent = true
 -- o.cursorlineopt ='both' -- to enable cursorline!
-o.fileencoding = "utf-8"
+-- fileencoding is buffer-local and can fail at startup on non-modifiable buffers (E21).
 o.scrolloff = 10
 o.inccommand = "split"
 o.ignorecase = true
