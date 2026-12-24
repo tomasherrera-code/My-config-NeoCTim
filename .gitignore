@@ -6,3 +6,4 @@ undo/
 tools/*/target/
 lua/.atl/
 lua/odd/
+odd/

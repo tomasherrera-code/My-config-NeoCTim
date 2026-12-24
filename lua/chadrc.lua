@@ -59,7 +59,7 @@ vim.api.nvim_create_user_command("NvPluginInstaller", open_plugin_installer_floa
 })
 
 M.base46 = {
-  theme = "ayu_dark",
+  theme = "system",
 
   hl_override = {
     Comment = { italic = true },

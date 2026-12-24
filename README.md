@@ -11,8 +11,12 @@ Configs de [Neovim](https://neovim.io/) publicadas en tres ramas según entorno:
 ## Qué incluye `PC-home-config`
 
 - **UI y `noice.nvim` (`lua/plugins/custom/noice.lua`)**:
-  - Cambio en caliente del estilo de `cmdline` con `:CmdlineCustom`, `:cmdline_custom` o `<leader>uc` y persistencia automática.
-  - 6 estilos incluidos: `Popup (cuadradito)`, `Clásico (abajo)`, `Spotlight (sin bordes)`, `Barra superior (ancha)`, `VS Code Command Palette` y `Zed Command Palette`.
+  - Cambio en caliente del estilo de `cmdline` con `:CmdlineCustom`, `:cmdline_custom` o `<leader>uc` (atajos `1-7`, `j/k`, clic y persistencia automática).
+  - 7 estilos incluidos: `Popup (cuadradito)`, `Clásico (abajo)`, `Spotlight (sin bordes)`, `Barra superior (ancha)`, `VS Code Command Palette`, `Zed Command Palette` y `NvChad nativo (por defecto)`.
+- **Transparencia (`lua/plugins/custom/transparent.lua`)**:
+  - `xiyaowong/transparent.nvim` activado por defecto y sincronizado con los recargues de tema de NvChad (`:TransparentToggle`, `:TransparentEnable`, `:TransparentDisable`).
+- **Tema dinámico `system` (`lua/themes/system.lua`, `lua/configs/system_theme.lua`)**:
+  - Disponible en el selector de temas de NvChad (`th` en `NvDash` o `:lua require('nvchad.themes').open()`), adapta automáticamente sus colores (modo oscuro o claro) a la paleta del escritorio (`~/.cache/ryoku/colors.json`, con fallback a `~/.config/kitty/current-theme.conf`) y se recarga en vivo (o manualmente con `:SystemThemeReload`).
 - **Dashboard e instalador TUI (`lua/chadrc.lua`, `tools/nvim-plugin-installer`)**:
   - Acceso rápido desde `NvDash` (`pi`) o `:NvPluginInstaller`.
 - **Lenguajes y debugging**:
