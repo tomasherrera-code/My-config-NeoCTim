@@ -6,6 +6,7 @@ return {
     {
       "rcarriga/nvim-notify",
       opts = {
+        background_colour = "#000000",
         timeout = 3000,
         render = "wrapped-compact",
         stages = "fade_in_slide_out",
